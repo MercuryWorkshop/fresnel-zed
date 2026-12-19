@@ -52,6 +52,13 @@ impl PlatformDisplay for HeadlessDisplay {
 
 struct HeadlessWindowState {
     bounds: Bounds<Pixels>,
+    /// The consumer's display scale (`0x0B`): it sizes and points in device
+    /// pixels, and GPUI lays out in device pixels divided by this.
+    scale: f32,
+    /// The size the consumer last asked for, in device pixels: what the
+    /// render target is, and what the logical size is recomputed from when
+    /// the scale changes.
+    device_size: Option<(u32, u32)>,
     display: Rc<dyn PlatformDisplay>,
     input_handler: Option<PlatformInputHandler>,
     title: Option<String>,
@@ -163,6 +170,8 @@ impl HeadlessWindow {
     pub(crate) fn new(params: WindowParams, display: Rc<dyn PlatformDisplay>) -> Self {
         Self(Rc::new(RefCell::new(HeadlessWindowState {
             bounds: params.bounds,
+            scale: 1.0,
+            device_size: None,
             display,
             input_handler: None,
             title: None,
@@ -192,6 +201,8 @@ impl HeadlessWindow {
     ) -> Self {
         Self(Rc::new(RefCell::new(HeadlessWindowState {
             bounds: params.bounds,
+            scale: 1.0,
+            device_size: None,
             display,
             input_handler: None,
             title: None,
@@ -236,28 +247,60 @@ impl HeadlessWindow {
     /// Resize the embed surface to match the consumer's display area: resize the
     /// offscreen render target and notify GPUI so it relayouts at the new size.
     pub(crate) fn resize_embed(&self, width: u32, height: u32) {
-        let size = Size {
-            width: px(width as f32),
-            height: px(height as f32),
-        };
         {
             let mut state = self.0.borrow_mut();
-            if state.bounds.size == size {
+            if state.device_size == Some((width, height)) {
                 return;
             }
-            state.bounds.size = size;
-            // The reallocated buffers are blank even if the scene is identical.
-            state.force_frame = true;
+            state.device_size = Some((width, height));
             if let Some(renderer) = state.renderer.as_mut() {
                 renderer.resize_offscreen(width, height);
             }
         }
-        let mut cb = self.0.borrow_mut().resize.take();
-        if let Some(cb) = cb.as_mut() {
-            // Scale factor is 1.0 for embed windows (see `scale_factor`).
-            cb(size, 1.0);
+        self.relayout();
+    }
+
+    /// The consumer's display scale changed (`0x0B`, a percentage there): lay
+    /// out at the new logical size, still rendering every device pixel.
+    pub(crate) fn set_scale(&self, scale: f32) {
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
         }
-        self.0.borrow_mut().resize = cb;
+        {
+            let mut state = self.0.borrow_mut();
+            if state.scale == scale {
+                return;
+            }
+            state.scale = scale;
+        }
+        self.relayout();
+    }
+
+    pub(crate) fn scale(&self) -> f32 {
+        self.0.borrow().scale
+    }
+
+    fn relayout(&self) {
+        let (size, scale) = {
+            let mut state = self.0.borrow_mut();
+            let scale = state.scale;
+            let size = match state.device_size {
+                Some((width, height)) => Size {
+                    width: px(width as f32 / scale),
+                    height: px(height as f32 / scale),
+                },
+                None => state.bounds.size,
+            };
+            state.bounds.size = size;
+            // The reallocated buffers are blank even if the scene is identical.
+            state.force_frame = true;
+            (size, scale)
+        };
+        let mut callback = self.0.borrow_mut().resize.take();
+        if let Some(callback) = callback.as_mut() {
+            callback(size, scale);
+        }
+        self.0.borrow_mut().resize = callback;
     }
 
     /// Enable zero-copy dma-buf export on the embed renderer, returning the
@@ -374,7 +417,7 @@ impl PlatformWindow for HeadlessWindow {
     }
 
     fn scale_factor(&self) -> f32 {
-        1.0
+        self.0.borrow().scale
     }
 
     fn appearance(&self) -> WindowAppearance {

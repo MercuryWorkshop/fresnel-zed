@@ -65,6 +65,16 @@ enum EmbedInput {
         dx: f32,
         dy: f32,
     },
+    /// A touchpad's scroll, in device pixels (`0x0C`), where `Scroll` is in
+    /// wheel notches.
+    ScrollPixels {
+        dx: f32,
+        dy: f32,
+    },
+    /// The consumer's display scale as a percentage (`0x0B`).
+    ScalePercent {
+        percent: u32,
+    },
     Resize {
         width: u32,
         height: u32,
@@ -159,9 +169,20 @@ fn read_embed_input(r: &mut impl Read) -> std::io::Result<EmbedInput> {
             let text = read_length_prefixed(r, u32::from_le_bytes(len) as usize)?;
             Ok(EmbedInput::Clipboard { text })
         }
+        0x0B => {
+            let mut b = [0u8; 4];
+            r.read_exact(&mut b)?;
+            Ok(EmbedInput::ScalePercent {
+                percent: u32::from_le_bytes(b),
+            })
+        }
+        0x0C => Ok(EmbedInput::ScrollPixels {
+            dx: f32_le(r)?,
+            dy: f32_le(r)?,
+        }),
         other => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("bad input tag {other}"),
+            format!("unknown embed input tag {other:#04x}"),
         )),
     }
 }
@@ -580,9 +601,23 @@ impl LinuxClient for HeadlessClient {
                 let queue = Arc::clone(&queue);
                 let connected = Arc::clone(&connected);
                 std::thread::spawn(move || {
-                    while let Ok(msg) = read_embed_input(&mut reader) {
-                        if let Ok(mut q) = queue.lock() {
-                            q.push_back(msg);
+                    loop {
+                        match read_embed_input(&mut reader) {
+                            Ok(msg) => {
+                                if let Ok(mut q) = queue.lock() {
+                                    q.push_back(msg);
+                                }
+                            }
+                            // A tag this build can't decode ends the window like
+                            // a hang-up does (its length is unknown, so nothing
+                            // after it can be read), and the last window going
+                            // ends the editor: say why, or it looks like a clean
+                            // exit for no reason.
+                            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                                log::error!("[zed-embed] closing the window: {error}");
+                                break;
+                            }
+                            Err(_) => break,
                         }
                     }
                     connected.store(false, std::sync::atomic::Ordering::Release);
@@ -670,7 +705,10 @@ impl LinuxClient for HeadlessClient {
                         for msg in drained {
                             match msg {
                                 EmbedInput::PointerMove { x, y } => {
-                                    last_pos = point(px(x), px(y));
+                                    // Device pixels from the consumer; GPUI's are
+                                    // logical.
+                                    let scale = win.scale();
+                                    last_pos = point(px(x / scale), px(y / scale));
                                     win.dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
                                         position: last_pos,
                                         pressed_button,
@@ -743,6 +781,26 @@ impl LinuxClient for HeadlessClient {
                                             touch_phase: TouchPhase::Moved,
                                         },
                                     ));
+                                }
+                                EmbedInput::ScrollPixels { dx, dy } => {
+                                    // Pixels straight through, as a touchpad is
+                                    // meant to scroll; logical, like the pointer,
+                                    // and negated like notch scrolling.
+                                    let scale = win.scale();
+                                    win.dispatch_input(PlatformInput::ScrollWheel(
+                                        ScrollWheelEvent {
+                                            position: last_pos,
+                                            delta: ScrollDelta::Pixels(point(
+                                                px(-dx / scale),
+                                                px(-dy / scale),
+                                            )),
+                                            modifiers: Modifiers::default(),
+                                            touch_phase: TouchPhase::Moved,
+                                        },
+                                    ));
+                                }
+                                EmbedInput::ScalePercent { percent } => {
+                                    win.set_scale(percent as f32 / 100.0);
                                 }
                                 EmbedInput::ModifiersChanged { modifiers } => {
                                     win.dispatch_input(PlatformInput::ModifiersChanged(
@@ -896,5 +954,32 @@ mod tests {
         host.write_all(b"RFB \x00").unwrap();
         drop(host);
         assert_eq!(read_embed_cwd(&mut zed).as_deref(), Some(""));
+    }
+
+    /// The consumer sends the display scale (`0x0B`) whenever it is not 100%,
+    /// and touchpad scrolls as pixels (`0x0C`). This decoder knew neither, and
+    /// an unknown tag ends the window, so on a scaled display the editor quit
+    /// as soon as it was shown.
+    #[test]
+    fn scale_and_pixel_scroll_are_decoded() {
+        let mut wire = vec![0x0B];
+        wire.extend_from_slice(&150u32.to_le_bytes());
+        wire.push(0x0C);
+        wire.extend_from_slice(&1.5f32.to_le_bytes());
+        wire.extend_from_slice(&(-2.0f32).to_le_bytes());
+        let mut reader = std::io::Cursor::new(wire);
+        assert!(matches!(
+            read_embed_input(&mut reader),
+            Ok(EmbedInput::ScalePercent { percent: 150 })
+        ));
+        assert!(matches!(
+            read_embed_input(&mut reader),
+            Ok(EmbedInput::ScrollPixels { dx, dy }) if dx == 1.5 && dy == -2.0
+        ));
+
+        let error = read_embed_input(&mut std::io::Cursor::new(vec![0x7F]))
+            .err()
+            .expect("an unknown tag is an error");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
 }
