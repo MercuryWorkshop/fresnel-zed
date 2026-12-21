@@ -506,6 +506,12 @@ fn mouse_button(button: u8) -> MouseButton {
 pub(crate) struct EmbedInputState {
     position: Point<Pixels>,
     pressed_button: Option<MouseButton>,
+    /// Held now, as the consumer last said: pointer and scroll messages carry
+    /// none of their own.
+    modifiers: Modifiers,
+    /// The last press, for counting double and triple clicks.
+    last_press: Option<(MouseButton, Point<Pixels>, std::time::Instant)>,
+    click_count: usize,
     /// This window's own frame clock. One editor serves every pane, each pane
     /// may be on a different display, and the `Display` message names the one
     /// its consumer is on — so it has to move this window's pacing, not
@@ -518,8 +524,28 @@ impl EmbedInputState {
         Self {
             position: Point::default(),
             pressed_button: None,
+            modifiers: Modifiers::default(),
+            last_press: None,
+            click_count: 0,
             frame_clock,
         }
+    }
+
+    /// How many clicks in a row this press makes: AppKit counts them for a
+    /// native window, and an embed has no `NSEvent` to ask.
+    fn count_press(&mut self, button: MouseButton) -> usize {
+        const INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+        const SLOP: Pixels = px(4.);
+        let now = std::time::Instant::now();
+        let again = self.last_press.is_some_and(|(last, at, when)| {
+            last == button
+                && now.duration_since(when) < INTERVAL
+                && (at.x - self.position.x).abs() < SLOP
+                && (at.y - self.position.y).abs() < SLOP
+        });
+        self.last_press = Some((button, self.position, now));
+        self.click_count = if again { self.click_count + 1 } else { 1 };
+        self.click_count
     }
 
     /// Apply one decoded message to the window. Returns false when the message
@@ -535,18 +561,19 @@ impl EmbedInputState {
                 window.dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
                     position: self.position,
                     pressed_button: self.pressed_button,
-                    modifiers: Modifiers::default(),
+                    modifiers: self.modifiers,
                 }));
             }
             EmbedInput::Button { button, pressed } => {
                 let button = mouse_button(button);
                 if pressed {
                     self.pressed_button = Some(button);
+                    let click_count = self.count_press(button);
                     window.dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
                         button,
                         position: self.position,
-                        modifiers: Modifiers::default(),
-                        click_count: 1,
+                        modifiers: self.modifiers,
+                        click_count,
                         first_mouse: false,
                     }));
                 } else {
@@ -554,8 +581,8 @@ impl EmbedInputState {
                     window.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
                         button,
                         position: self.position,
-                        modifiers: Modifiers::default(),
-                        click_count: 1,
+                        modifiers: self.modifiers,
+                        click_count: self.click_count,
                     }));
                 }
             }
@@ -567,7 +594,7 @@ impl EmbedInputState {
                 window.dispatch_input(PlatformInput::ScrollWheel(ScrollWheelEvent {
                     position: self.position,
                     delta: ScrollDelta::Lines(point(-dx * SCROLL_LINES, -dy * SCROLL_LINES)),
-                    modifiers: Modifiers::default(),
+                    modifiers: self.modifiers,
                     touch_phase: TouchPhase::Moved,
                 }));
             }
@@ -580,11 +607,12 @@ impl EmbedInputState {
                 window.dispatch_input(PlatformInput::ScrollWheel(ScrollWheelEvent {
                     position: self.position,
                     delta: ScrollDelta::Pixels(point(px(-dx / scale), px(-dy / scale))),
-                    modifiers: Modifiers::default(),
+                    modifiers: self.modifiers,
                     touch_phase: TouchPhase::Moved,
                 }));
             }
             EmbedInput::ModifiersChanged { modifiers } => {
+                self.modifiers = modifiers;
                 window.dispatch_input(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
                     modifiers,
                     capslock: Capslock { on: false },
@@ -597,6 +625,7 @@ impl EmbedInputState {
                 modifiers,
                 pressed,
             } => {
+                self.modifiers = modifiers;
                 let keystroke = Keystroke {
                     modifiers,
                     key,
